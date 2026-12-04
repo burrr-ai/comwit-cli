@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 import { buildBinaries, targets } from "./build.mjs";
-import { packRelease, publishRelease, request, restoreRelease, validateTag, verifyRelease } from "./release.mjs";
+import { detectRelease, packRelease, publishRelease, request, restoreRelease, validateTag, verifyRelease } from "./release.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const fixture = mkdtempSync(path.join(tmpdir(), "comwit-release-test-"));
@@ -34,6 +35,33 @@ const fakeGo = (_command, args, options) => {
 };
 const manifest = packRelease(source, output, tag, sha, src => buildBinaries(src, fakeGo));
 const integrity = `sha512-${createHash("sha512").update(readFileSync(path.join(output, "comwit-cli-1.2.3.tgz"))).digest("base64")}`;
+
+test("main push detection compares the event commits regardless of tag presence", () => {
+  const repo = path.join(fixture, "push");
+  mkdirSync(repo);
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  const writeVersion = version => writeFileSync(path.join(repo, "package.json"), JSON.stringify({ version }));
+  const commit = message => {
+    git("add", "package.json");
+    git("-c", "user.name=Release test", "-c", "user.email=release@example.com",
+      "commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", message);
+    return git("rev-parse", "HEAD");
+  };
+  git("init", "-q");
+  writeVersion("1.2.2");
+  const before = commit("previous version");
+  const unchanged = commit("no version change");
+  assert.equal(detectRelease(repo, before, unchanged), "");
+  writeVersion("1.2.3");
+  commit("version bump");
+  const after = commit("another commit in the same push");
+  writeVersion("9.9.9");
+  assert.equal(detectRelease(repo, "", after), "");
+  assert.equal(detectRelease(repo, "0".repeat(40), after), "");
+  assert.equal(detectRelease(repo, before, after), tag);
+  git("tag", tag);
+  assert.equal(detectRelease(repo, before, after), tag);
+});
 
 test("one build per target and one cache; hooks disabled; both channels carry identical bytes", () => {
   assert.equal(builds.length, 6);
@@ -89,10 +117,20 @@ function publication(options = {}) {
       if (options.missingTag) { assert.equal(missing, true); return null; }
       return json({ object: { type: options.annotated ? "tag" : "commit", sha: options.tagSha || sha } });
     }
+    const tagObjectSha = "c".repeat(40);
+    if (endpoint.endsWith("/git/tags")) {
+      assert.equal(method, "POST");
+      const body = JSON.parse(init.body);
+      assert.equal(body.tag, tag);
+      assert.equal(body.object, sha);
+      assert.equal(body.type, "commit");
+      assert.ok(body.message);
+      return json({ sha: tagObjectSha });
+    }
     if (endpoint.includes("/git/tags/")) return json({ object: { type: "commit", sha } });
     if (endpoint.endsWith("/git/refs")) {
-      assert.deepEqual(JSON.parse(init.body), { ref: `refs/tags/${tag}`, sha });
-      return json({ object: { type: "commit", sha } });
+      assert.deepEqual(JSON.parse(init.body), { ref: `refs/tags/${tag}`, sha: tagObjectSha });
+      return json({ object: { type: "tag", sha: tagObjectSha } });
     }
     if (endpoint.includes("/releases/tags/") || endpoint.endsWith("/releases")) {
       const listed = url.searchParams.has("page");
@@ -120,9 +158,11 @@ function publication(options = {}) {
     assert.equal(command, process.env.NPM || "npm");
     assert.equal(args[0], "publish");
     assert.ok(args.includes("--ignore-scripts"));
+    assert.ok(args.includes("--provenance"));
     assert.ok(args[1].endsWith("comwit-cli-1.2.3.tgz"));
     published.push(args);
     hasNpm = true;
+    return { status: 0, stderr: "" };
   };
   return { api, run, calls, published, assets, allFiles };
 }
@@ -139,9 +179,9 @@ after(() => {
   else process.env.GH_TOKEN = previousToken;
 });
 
-test("new release creates exact tag, draft, all assets, then publishes npm once", async () => {
+test("new release creates an annotated tag, draft, all assets, then publishes npm once", async () => {
   const f = publication({ missingTag: true, missingRelease: true, hasNpm: false });
-  await publishRelease(output, tag, sha, true, f.api, f.run);
+  await publishRelease(output, tag, sha, f.api, f.run);
   assert.equal(f.published.length, 1);
   assert.deepEqual([...f.assets.keys()].sort(), f.allFiles.sort());
   assert.ok(f.calls.some(c => c.method === "PATCH"));
@@ -149,9 +189,23 @@ test("new release creates exact tag, draft, all assets, then publishes npm once"
 
 test("existing annotated tag, complete release, and matching npm version are a no-op", async () => {
   const f = publication({ annotated: true, existingAssets: [...Object.keys(manifest.files), "release.json"] });
-  await publishRelease(output, tag, sha, true, f.api, f.run);
+  await publishRelease(output, tag, sha, f.api, f.run);
   assert.equal(f.published.length, 0);
   assert.ok(f.calls.every(c => c.method === "GET"));
+});
+
+test("an existing tag can resume either missing publication independently", async () => {
+  const githubMissing = publication({ annotated: true, missingRelease: true });
+  await publishRelease(output, tag, sha, githubMissing.api, githubMissing.run);
+  assert.deepEqual([...githubMissing.assets.keys()].sort(), githubMissing.allFiles.sort());
+  assert.ok(githubMissing.calls.some(c => c.method === "PATCH"));
+  assert.ok(githubMissing.calls.every(c => !c.endpoint.includes("/git/") || c.method === "GET"));
+  assert.equal(githubMissing.published.length, 0);
+
+  const npmMissing = publication({ annotated: true, hasNpm: false, existingAssets: githubMissing.allFiles });
+  await publishRelease(output, tag, sha, npmMissing.api, npmMissing.run);
+  assert.ok(npmMissing.calls.every(c => c.method === "GET"));
+  assert.equal(npmMissing.published.length, 1);
 });
 
 test("a later repair restores the original bundle without compilation or packing", async () => {
@@ -171,18 +225,28 @@ test("missing or incomplete releases fall back to the single build", async () =>
   }
 });
 
-test("partial draft resumes only missing assets; npm remains explicitly disabled", async () => {
-  const f = publication({ draft: true, existingAssets: ["comwit_linux_amd64.tar.gz"] });
-  await publishRelease(output, tag, sha, false, f.api, f.run);
+test("partial draft resumes missing assets and publishes missing npm version", async () => {
+  const f = publication({ draft: true, existingAssets: ["comwit_linux_amd64.tar.gz"], hasNpm: false });
+  await publishRelease(output, tag, sha, f.api, f.run);
   assert.equal(f.calls.filter(c => c.method === "POST").length, 6);
-  assert.equal(f.published.length, 0);
-  assert.ok(!f.calls.some(c => c.endpoint.startsWith("/comwit-cli/")));
+  assert.equal(f.published.length, 1);
+});
+
+test("npm authentication failure names the OIDC settings to check", async () => {
+  const f = publication({ hasNpm: false });
+  const run = () => ({ status: 1, stderr: "npm error code ENEEDAUTH\n" });
+  await assert.rejects(publishRelease(output, tag, sha, f.api, run),
+    /npm OIDC authentication failed: .*id-token: write.*release\.yml/);
 });
 
 test("unprotected main, off-main source, and moved tags fail before writes", async () => {
-  for (const options of [{ protected: false }, { ancestry: "diverged" }, { tagSha: "b".repeat(40) }]) {
+  for (const [options, error] of [
+    [{ protected: false }, /main must be protected/],
+    [{ ancestry: "diverged" }, /source is not on main/],
+    [{ tagSha: "b".repeat(40) }, /existing tag points to a different source commit/],
+  ]) {
     const f = publication(options);
-    await assert.rejects(publishRelease(output, tag, sha, true, f.api, f.run));
+    await assert.rejects(publishRelease(output, tag, sha, f.api, f.run), error);
     assert.ok(f.calls.every(c => c.method === "GET"));
     assert.equal(f.published.length, 0);
   }
@@ -191,7 +255,7 @@ test("unprotected main, off-main source, and moved tags fail before writes", asy
 test("conflicting GitHub and npm assets fail without overwrite or republish", async () => {
   for (const options of [{ existingAssets: ["checksums.txt"], badAsset: true }, { integrity: "different" }]) {
     const f = publication(options);
-    await assert.rejects(publishRelease(output, tag, sha, true, f.api, f.run), /differs/);
+    await assert.rejects(publishRelease(output, tag, sha, f.api, f.run), /differs/);
     assert.equal(f.published.length, 0);
   }
 });
@@ -208,7 +272,7 @@ test("only HTTP 404 means absent, never authorization failure or outage", async 
   } finally { globalThis.fetch = original; }
 });
 
-test("workflow contract: open PRs, one test/build pass, protected source, App and opt-in OIDC", () => {
+test("workflow contract: open PRs, one test/build pass, protected source, App and OIDC", () => {
   const ci = readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8");
   const release = readFileSync(path.join(root, ".github/workflows/release.yml"), "utf8");
   assert.match(ci, /types: \[opened, synchronize, reopened, ready_for_review\]/);
@@ -222,21 +286,25 @@ test("workflow contract: open PRs, one test/build pass, protected source, App an
     }
   }
   assert.match(release, /github.ref == 'refs\/heads\/main'/);
+  assert.match(release, /push:\n\s+branches: \[main\]/);
+  assert.match(release, /BEFORE_SHA: \$\{\{ github.event.before \}\}/);
+  assert.match(release, /release\.mjs detect \. "\$BEFORE_SHA" "\$GITHUB_SHA"/);
+  assert.doesNotMatch(release, /^\s+tags:/m);
   assert.match(release, /github.actor != 'burrr-ai-release-automation\[bot\]'/);
   assert.match(release, /branches\/main.*--jq \.protected/);
   assert.match(release, /git merge-base --is-ancestor "\$source_sha" origin\/main/);
-  assert.match(release, /git rev-parse "refs\/tags\/\$VERSION\^\{commit\}"/);
+  assert.match(release, /git rev-parse --verify "refs\/tags\/\$VERSION\^\{commit\}"/);
   assert.equal((release.match(/release.mjs pack /g) || []).length, 1);
   assert.match(release, /if: steps.restore.outputs.restored != 'true'/);
   assert.match(release, /cache: false/);
   assert.match(release, /GOCACHE=\$RUNNER_TEMP\/comwit-release-go-cache/);
-  assert.match(release, /needs: build/);
+  assert.match(release, /if: needs\.source\.outputs\.version != ''/);
+  assert.match(release, /needs: \[source, build\]/);
   assert.match(release, /id-token: write/);
   assert.match(release, /- name: Require release App client ID\n\s+env:\n\s+APP_CLIENT_ID: \$\{\{ vars\.COMWIT_RELEASE_APP_CLIENT_ID \}\}\n\s+run: \|\n\s+if \[\[ -z "\$APP_CLIENT_ID" \]\]; then\n\s+echo "::error::Set the COMWIT_RELEASE_APP_CLIENT_ID organization variable"\n\s+exit 1\n\s+fi/);
   assert.match(release, /app-id: \$\{\{ vars\.COMWIT_RELEASE_APP_CLIENT_ID \}\}/);
   assert.match(release, /permission-contents: write/);
-  assert.match(release, /default: false/);
-  assert.match(release, /PUBLISH_NPM: .*inputs.publish_npm/);
+  assert.doesNotMatch(release, /publish_npm/i);
   assert.ok(!release.includes("NODE_AUTH_TOKEN"));
   assert.equal(JSON.parse(readFileSync(path.join(root, "package.json"))).scripts.prepack, undefined);
 });

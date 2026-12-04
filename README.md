@@ -128,19 +128,13 @@ for Storage/S3 setup, query limits, PITR, domains, apps, and deploy workflows.
 
 ## Releasing
 
-The **CLI release** workflow (`.github/workflows/release.yml`) owns publication.
-Merge matching versions in `cmd/comwit/main.go` and `package.json` into protected
-`main`, then dispatch from `main`:
+Merge a matching version bump in `cmd/comwit/main.go` and `package.json` into protected `main` to release to GitHub and npm.
+Rerun a failed version-bump workflow to resume publication from the same commit.
+You can also repair a tagged release by dispatching the **CLI release** workflow from `main`.
 
 ```sh
 gh workflow run release.yml --ref main -f version=vX.Y.Z
 ```
-
-Pushing a `vX.Y.Z` tag also releases its exact commit, provided that commit is
-on protected `main`. A dispatch uses an existing tag's commit for repair, or the
-dispatch's main commit for a new version. Annotated tags are supported; a moved
-tag or mismatched version is rejected. App-created tags during dispatch do not
-start another build.
 
 The workflow runs Go tests once, validates version identity, and builds the six
 darwin/linux/windows × amd64/arm64 targets once with a shared Go cache. It packages
@@ -165,13 +159,6 @@ One-time setup before the first release:
    `release.yml`, and no environment name. Enable direct `npm publish` for this
    publisher. The workflow uses Node 24, npm 11.17.0, and `id-token: write`; no
    npm token is needed.
-
-npm publication is disabled by default, including for tag pushes. After the
-trusted publisher is configured, publish both channels or repair the npm mirror:
-
-```sh
-gh workflow run release.yml --ref main -f version=vX.Y.Z -f publish_npm=true
-```
 
 For a failed publication, use **Re-run failed jobs**: the publish job downloads
 the original qualified artifact (retained for 90 days) without testing or
