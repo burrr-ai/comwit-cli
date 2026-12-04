@@ -36,15 +36,31 @@ const fakeGo = (_command, args, options) => {
 const manifest = packRelease(source, output, tag, sha, src => buildBinaries(src, fakeGo));
 const integrity = `sha512-${createHash("sha512").update(readFileSync(path.join(output, "comwit-cli-1.2.3.tgz"))).digest("base64")}`;
 
-test("main push detection admits only a version without an exact tag", () => {
-  const git = (...args) => execFileSync("git", args, { cwd: source });
+test("main push detection compares the event commits regardless of tag presence", () => {
+  const repo = path.join(fixture, "push");
+  mkdirSync(repo);
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  const writeVersion = version => writeFileSync(path.join(repo, "package.json"), JSON.stringify({ version }));
+  const commit = message => {
+    git("add", "package.json");
+    git("-c", "user.name=Release test", "-c", "user.email=release@example.com",
+      "commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", message);
+    return git("rev-parse", "HEAD");
+  };
   git("init", "-q");
-  git("-c", "user.name=Release test", "-c", "user.email=release@example.com",
-    "commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "test");
-  git("tag", "v1.2.30");
-  assert.equal(detectRelease(source), tag);
+  writeVersion("1.2.2");
+  const before = commit("previous version");
+  const unchanged = commit("no version change");
+  assert.equal(detectRelease(repo, before, unchanged), "");
+  writeVersion("1.2.3");
+  commit("version bump");
+  const after = commit("another commit in the same push");
+  writeVersion("9.9.9");
+  assert.equal(detectRelease(repo, "", after), "");
+  assert.equal(detectRelease(repo, "0".repeat(40), after), "");
+  assert.equal(detectRelease(repo, before, after), tag);
   git("tag", tag);
-  assert.equal(detectRelease(source), "");
+  assert.equal(detectRelease(repo, before, after), tag);
 });
 
 test("one build per target and one cache; hooks disabled; both channels carry identical bytes", () => {
@@ -178,6 +194,20 @@ test("existing annotated tag, complete release, and matching npm version are a n
   assert.ok(f.calls.every(c => c.method === "GET"));
 });
 
+test("an existing tag can resume either missing publication independently", async () => {
+  const githubMissing = publication({ annotated: true, missingRelease: true });
+  await publishRelease(output, tag, sha, githubMissing.api, githubMissing.run);
+  assert.deepEqual([...githubMissing.assets.keys()].sort(), githubMissing.allFiles.sort());
+  assert.ok(githubMissing.calls.some(c => c.method === "PATCH"));
+  assert.ok(githubMissing.calls.every(c => !c.endpoint.includes("/git/") || c.method === "GET"));
+  assert.equal(githubMissing.published.length, 0);
+
+  const npmMissing = publication({ annotated: true, hasNpm: false, existingAssets: githubMissing.allFiles });
+  await publishRelease(output, tag, sha, npmMissing.api, npmMissing.run);
+  assert.ok(npmMissing.calls.every(c => c.method === "GET"));
+  assert.equal(npmMissing.published.length, 1);
+});
+
 test("a later repair restores the original bundle without compilation or packing", async () => {
   const f = publication({ existingAssets: [...Object.keys(manifest.files), "release.json"] });
   const restored = path.join(fixture, "restored");
@@ -210,9 +240,13 @@ test("npm authentication failure names the OIDC settings to check", async () => 
 });
 
 test("unprotected main, off-main source, and moved tags fail before writes", async () => {
-  for (const options of [{ protected: false }, { ancestry: "diverged" }, { tagSha: "b".repeat(40) }]) {
+  for (const [options, error] of [
+    [{ protected: false }, /main must be protected/],
+    [{ ancestry: "diverged" }, /source is not on main/],
+    [{ tagSha: "b".repeat(40) }, /existing tag points to a different source commit/],
+  ]) {
     const f = publication(options);
-    await assert.rejects(publishRelease(output, tag, sha, f.api, f.run));
+    await assert.rejects(publishRelease(output, tag, sha, f.api, f.run), error);
     assert.ok(f.calls.every(c => c.method === "GET"));
     assert.equal(f.published.length, 0);
   }
@@ -253,6 +287,8 @@ test("workflow contract: open PRs, one test/build pass, protected source, App an
   }
   assert.match(release, /github.ref == 'refs\/heads\/main'/);
   assert.match(release, /push:\n\s+branches: \[main\]/);
+  assert.match(release, /BEFORE_SHA: \$\{\{ github.event.before \}\}/);
+  assert.match(release, /release\.mjs detect \. "\$BEFORE_SHA" "\$GITHUB_SHA"/);
   assert.doesNotMatch(release, /^\s+tags:/m);
   assert.match(release, /github.actor != 'burrr-ai-release-automation\[bot\]'/);
   assert.match(release, /branches\/main.*--jq \.protected/);

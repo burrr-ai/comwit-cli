@@ -18,12 +18,18 @@ export function validateTag(tag) {
   return tag.slice(1);
 }
 
-export function detectRelease(source) {
-  const { version } = JSON.parse(readFileSync(path.join(source, "package.json"), "utf8"));
+export function detectRelease(source, before, after) {
+  if (!before || before === "0".repeat(40)) return "";
+  const versionAt = sha => {
+    assert.match(sha, /^[a-f0-9]{40}$/, "expected exact commit for release detection");
+    const contents = execFileSync("git", ["show", `${sha}:package.json`], { cwd: source, encoding: "utf8" });
+    return JSON.parse(contents).version;
+  };
+  const version = versionAt(after);
+  if (version === versionAt(before)) return "";
   const tag = `v${version}`;
   validateTag(tag);
-  const existing = execFileSync("git", ["tag", "--list", tag], { cwd: source, encoding: "utf8" });
-  return existing ? "" : tag;
+  return tag;
 }
 
 const readTar = (archive, entry) => execFileSync("tar", ["-xOf", archive, entry], { maxBuffer });
@@ -77,7 +83,7 @@ export function verifyRelease(output, tag, sha) {
   const manifest = JSON.parse(readFileSync(path.join(output, "release.json"), "utf8"));
   assert.equal(manifest.tag, tag);
   assert.equal(manifest.version, version);
-  assert.equal(manifest.sourceSha, sha);
+  assert.equal(manifest.sourceSha, sha, "release bundle points to a different source commit");
   const archives = targets.filter(t => t.goos !== "windows")
     .map(t => `comwit_${t.goos}_${t.goarch}.tar.gz`);
   const npmArchive = `comwit-cli-${version}.tgz`;
@@ -237,7 +243,7 @@ export async function publishRelease(output, tag, sha, apiRequest = request, run
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [command, sourceOrOutput = ".", tag, sha] = process.argv.slice(2);
   const root = path.resolve(sourceOrOutput);
-  if (command === "detect") console.log(detectRelease(root));
+  if (command === "detect") console.log(detectRelease(root, tag, sha));
   else if (command === "pack") packRelease(root, path.join(root, "dist"), tag, sha);
   else if (command === "restore") {
     const restored = await restoreRelease(root, tag, sha);
@@ -246,5 +252,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   }
   else if (command === "verify") verifyRelease(root, tag, sha);
   else if (command === "publish") await publishRelease(root, tag, sha);
-  else throw new Error("usage: release.mjs detect [SOURCE] | pack SOURCE vX.Y.Z SHA | verify/publish DIST vX.Y.Z SHA");
+  else throw new Error("usage: release.mjs detect SOURCE BEFORE_SHA AFTER_SHA | pack SOURCE vX.Y.Z SHA | verify/publish DIST vX.Y.Z SHA");
 }

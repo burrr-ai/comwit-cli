@@ -37,10 +37,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            VERSION=$(node npm/scripts/release.mjs detect)
+            VERSION=$(node npm/scripts/release.mjs detect . "$BEFORE_SHA" "$GITHUB_SHA")
             [[ -n "$VERSION" ]] || exit 0
             source_sha=$GITHUB_SHA
           else

@@ -129,7 +129,8 @@ for Storage/S3 setup, query limits, PITR, domains, apps, and deploy workflows.
 ## Releasing
 
 Merge a matching version bump in `cmd/comwit/main.go` and `package.json` into protected `main` to release to GitHub and npm.
-To repair a tagged release, dispatch the **CLI release** workflow from `main`.
+Rerun a failed version-bump workflow to resume publication from the same commit.
+You can also repair a tagged release by dispatching the **CLI release** workflow from `main`.
 
 ```sh
 gh workflow run release.yml --ref main -f version=vX.Y.Z
