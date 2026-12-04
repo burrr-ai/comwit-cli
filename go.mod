@@ -3,6 +3,7 @@ module github.com/burrr-ai/comwit-cli
 go 1.25.0
 
 require (
+	github.com/klauspost/compress v1.20.5
 	modernc.org/libc v1.73.4
 	modernc.org/sqlite v1.53.0
 )
