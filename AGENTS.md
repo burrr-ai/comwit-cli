@@ -87,6 +87,6 @@ For release changes, inspect `.github/workflows/release.yml` and
 `npm run release:pack -- . vX.Y.Z "$(git rev-parse HEAD)"`, and
 `npm pack --dry-run --ignore-scripts`, then verify the generated artifacts.
 Publication and repair belong to the protected-main CLI release workflow;
-see README for App/OIDC setup and the explicit `publish_npm` input.
+see README for App/OIDC setup and manual repair.
 Local packaging never publishes. Do not restore the retired ambient-credential
 `release.sh` or `publish-npm.sh` publication paths.

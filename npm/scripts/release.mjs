@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync,
   rmSync, utimesSync, writeFileSync } from "node:fs";
@@ -17,6 +17,15 @@ export function validateTag(tag) {
   assert.match(tag, /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/, "expected vX.Y.Z");
   return tag.slice(1);
 }
+
+export function detectRelease(source) {
+  const { version } = JSON.parse(readFileSync(path.join(source, "package.json"), "utf8"));
+  const tag = `v${version}`;
+  validateTag(tag);
+  const existing = execFileSync("git", ["tag", "--list", tag], { cwd: source, encoding: "utf8" });
+  return existing ? "" : tag;
+}
+
 const readTar = (archive, entry) => execFileSync("tar", ["-xOf", archive, entry], { maxBuffer });
 
 // This command only builds and packages. It has no publication credentials or calls.
@@ -138,7 +147,7 @@ export async function restoreRelease(output, tag, sha, apiRequest = request) {
   return true;
 }
 
-export async function publishRelease(output, tag, sha, publishNpm, apiRequest = request, run = execFileSync) {
+export async function publishRelease(output, tag, sha, apiRequest = request, run = spawnSync) {
   const manifest = verifyRelease(output, tag, sha);
   const repo = process.env.GITHUB_REPOSITORY;
   assert.equal(repo, "burrr-ai/comwit-cli", "unexpected release repository");
@@ -157,7 +166,12 @@ export async function publishRelease(output, tag, sha, publishNpm, apiRequest = 
   const compare = await api(`compare/${sha}...main`);
   assert.ok(["ahead", "identical"].includes(compare.status), "source is not on main");
   let ref = await api(`git/ref/tags/${tag}`, null, true);
-  if (!ref) ref = await api("git/refs", { ref: `refs/tags/${tag}`, sha });
+  if (!ref) {
+    const annotated = await api("git/tags", { tag, message: `comwit CLI ${tag}`, object: sha,
+      type: "commit", tagger: { name: "burrr-ai-release-automation[bot]",
+        email: "321966342+burrr-ai-release-automation[bot]@users.noreply.github.com" } });
+    ref = await api("git/refs", { ref: `refs/tags/${tag}`, sha: annotated.sha });
+  }
   let object = ref.object;
   while (object.type === "tag") object = (await api(`git/tags/${object.sha}`)).object;
   assert.equal(object.type, "commit");
@@ -198,17 +212,20 @@ export async function publishRelease(output, tag, sha, publishNpm, apiRequest = 
       method: "PATCH", headers, body: JSON.stringify({ draft: false, make_latest: "legacy" })
     });
   }
-  if (!publishNpm) {
-    console.log("npm publication disabled; dispatch publish_npm=true after trusted-publisher setup");
-    return;
-  }
   const archive = path.join(output, `comwit-cli-${manifest.version}.tgz`);
   const integrity = `sha512-${createHash("sha512").update(readFileSync(archive)).digest("base64")}`;
   const registryURL = `https://registry.npmjs.org/comwit-cli/${manifest.version}`;
   let published = await apiRequest(registryURL, {}, true);
   if (!published) {
-    run(npm, ["publish", archive, "--ignore-scripts", "--access", "public",
-      "--registry", "https://registry.npmjs.org"], { stdio: "inherit" });
+    const result = run(npm, ["publish", archive, "--ignore-scripts", "--access", "public",
+      "--provenance", "--registry", "https://registry.npmjs.org"],
+    { stdio: ["ignore", "inherit", "pipe"], encoding: "utf8" });
+    if (result.error) throw result.error;
+    if (/^npm error code ENEEDAUTH$/m.test(result.stderr)) {
+      throw new Error("npm OIDC authentication failed: no registry credential obtained; check id-token: write and the comwit-cli trusted publisher for release.yml on burrr-ai/comwit-cli with no environment.");
+    }
+    process.stderr.write(result.stderr);
+    assert.equal(result.status, 0, "npm publish failed");
     published = await apiRequest(registryURL);
   }
   const metadata = await published.json();
@@ -220,13 +237,14 @@ export async function publishRelease(output, tag, sha, publishNpm, apiRequest = 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [command, sourceOrOutput = ".", tag, sha] = process.argv.slice(2);
   const root = path.resolve(sourceOrOutput);
-  if (command === "pack") packRelease(root, path.join(root, "dist"), tag, sha);
+  if (command === "detect") console.log(detectRelease(root));
+  else if (command === "pack") packRelease(root, path.join(root, "dist"), tag, sha);
   else if (command === "restore") {
     const restored = await restoreRelease(root, tag, sha);
     assert.ok(process.env.GITHUB_OUTPUT, "restore is a workflow operation");
     writeFileSync(process.env.GITHUB_OUTPUT, `restored=${restored}\n`, { flag: "a" });
   }
   else if (command === "verify") verifyRelease(root, tag, sha);
-  else if (command === "publish") await publishRelease(root, tag, sha, process.env.PUBLISH_NPM === "true");
-  else throw new Error("usage: release.mjs pack SOURCE vX.Y.Z SHA | verify/publish DIST vX.Y.Z SHA");
+  else if (command === "publish") await publishRelease(root, tag, sha);
+  else throw new Error("usage: release.mjs detect [SOURCE] | pack SOURCE vX.Y.Z SHA | verify/publish DIST vX.Y.Z SHA");
 }
