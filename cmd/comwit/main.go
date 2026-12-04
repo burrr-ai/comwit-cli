@@ -2030,33 +2030,6 @@ func findDNSRecord(records []dnsRecordView, id string) (dnsRecordView, bool) {
 	return dnsRecordView{}, false
 }
 
-func packageForUpload(path string, stderr io.Writer) (string, func(), error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return "", nil, err
-	}
-	if !info.IsDir() {
-		return path, nil, nil
-	}
-	tmp, err := os.CreateTemp("", "comwit-package-*.tar.zst")
-	if err != nil {
-		return "", nil, err
-	}
-	tmpPath := tmp.Name()
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", nil, err
-	}
-	fmt.Fprintf(stderr, "packing %s -> %s\n", path, tmpPath)
-	cmd := exec.Command("tar", "--zstd", "-cf", tmpPath, "-C", path, ".")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		_ = os.Remove(tmpPath)
-		return "", nil, fmt.Errorf("package directory with tar --zstd: %w: %s; pass a prebuilt .tar.zst if local tar lacks zstd support", err, strings.TrimSpace(string(output)))
-	}
-	return tmpPath, func() { _ = os.Remove(tmpPath) }, nil
-}
-
 func printDatabases(w io.Writer, databases []databaseListItem) {
 	fmt.Fprintln(w, "DATABASE ID\tNAME\tSTATUS\tURL")
 	for _, database := range databases {
