@@ -5,6 +5,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync,
   rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { buildBinaries, targets } from "./build.mjs";
@@ -153,7 +154,7 @@ export async function restoreRelease(output, tag, sha, apiRequest = request) {
   return true;
 }
 
-export async function publishRelease(output, tag, sha, apiRequest = request, run = spawnSync) {
+export async function publishRelease(output, tag, sha, apiRequest = request, run = spawnSync, wait = sleep) {
   const manifest = verifyRelease(output, tag, sha);
   const repo = process.env.GITHUB_REPOSITORY;
   assert.equal(repo, "burrr-ai/comwit-cli", "unexpected release repository");
@@ -232,7 +233,20 @@ export async function publishRelease(output, tag, sha, apiRequest = request, run
     }
     process.stderr.write(result.stderr);
     assert.equal(result.status, 0, "npm publish failed");
-    published = await apiRequest(registryURL);
+    // The registry can return 404 for several minutes after a successful publish.
+    const timeout = 15 * 60 * 1000;
+    const deadline = performance.now() + timeout;
+    const signal = AbortSignal.timeout(timeout);
+    let delay = 5000;
+    do {
+      published = await apiRequest(registryURL, { signal }, true);
+      if (published) break;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      await wait(Math.min(delay, remaining));
+      delay = Math.min(delay * 2, 60000);
+    } while (performance.now() < deadline);
+    assert.ok(published, `npm registry did not expose ${registryURL} within 15 minutes of publish`);
   }
   const metadata = await published.json();
   assert.equal(metadata.version, manifest.version);

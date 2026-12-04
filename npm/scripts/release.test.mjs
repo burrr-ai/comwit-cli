@@ -187,6 +187,23 @@ test("new release creates an annotated tag, draft, all assets, then publishes np
   assert.ok(f.calls.some(c => c.method === "PATCH"));
 });
 
+test("npm verification retries registry 404s after publishing with backoff", async () => {
+  const f = publication({ hasNpm: false });
+  const statuses = [404, 404, 200];
+  const delays = [];
+  const api = (url, init, missing) => {
+    if (url === "https://registry.npmjs.org/comwit-cli/1.2.3" && f.published.length) {
+      assert.equal(missing, true);
+      if (statuses.shift() === 404) return null;
+    }
+    return f.api(url, init, missing);
+  };
+  await publishRelease(output, tag, sha, api, f.run, async delay => { delays.push(delay); });
+  assert.equal(f.published.length, 1);
+  assert.deepEqual(statuses, []);
+  assert.deepEqual(delays, [5000, 10000]);
+});
+
 test("existing annotated tag, complete release, and matching npm version are a no-op", async () => {
   const f = publication({ annotated: true, existingAssets: [...Object.keys(manifest.files), "release.json"] });
   await publishRelease(output, tag, sha, f.api, f.run);
